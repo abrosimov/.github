@@ -20,3 +20,198 @@ exist in every repository that uses it; the bug form sets only `bug`, which GitH
 new repository.
 
 GitHub reads these defaults only while this repository is public, so nothing private belongs here.
+
+## Go CI standard
+
+Reusable workflows and one composite action that Go repositories call instead of carrying their own
+copies of the set-up, cache and gate logic. Each repository keeps its own job graph, its rules file
+and its repository-specific jobs; the standard supplies the pieces every Go repository repeats. It
+expects `go.mod` at the root of the repository, and sets up Go from it.
+
+| Artefact | Reference | Does |
+|---|---|---|
+| `go-plan.yml` | `abrosimov/.github/.github/workflows/go-plan.yml@<tag>` | Computes the run's plan: which jobs this change needs |
+| `go-task.yml` | `abrosimov/.github/.github/workflows/go-task.yml@<tag>` | Sets up Go and Task, restores (or saves) the cache, runs Taskfile targets |
+| `go-gate` | `abrosimov/.github/.github/actions/go-gate@<commit SHA of the tag> # <tag>` | Judges every needed job's result against the plan, inside the caller's `required` job |
+| `notify-failure.yml` | `abrosimov/.github/.github/workflows/notify-failure.yml@<tag>` | Records a failed run as an issue |
+
+### Planner interface
+
+The planner is not part of this repository. `go-plan.yml` and `go-gate` run whatever planner the
+caller names, either a package of the calling repository (`./cmd/ciplan`) or a pinned module
+version (`<module>/cmd/ciplan@<tag>`), through `go run`. They rely on this interface only:
+
+| Call | Reads | Writes | Exit |
+|---|---|---|---|
+| `check-rules -root <dir> -rules <path>` | the rules file and the work tree under `-root` | findings on standard output, fatal errors on standard error | 0 when the rules are usable and complete; non-zero fails `go-plan.yml` |
+| `plan -root <dir> -rules <path> [-since <sha>]` | the rules file, the git history, `GITHUB_EVENT_NAME` and the event payload | one line `plan=<single-line JSON>` appended to `$GITHUB_OUTPUT`, where `jobs.<job id>` is a boolean | 0 when a plan was written; non-zero fails `go-plan.yml` |
+| `gate -unmanaged <comma-separated needs>` | the plan from `PLAN`, the needs context as JSON from `NEEDS` | one line per violation | 0 accepts the run; non-zero rejects it |
+
+Which jobs a change selects, what happens when a change cannot be classified, and which results the
+gate accepts are decided by the planner and the caller's rules file, not by these workflows. The
+reference planner, `cmd/ciplan`, selects every job when it cannot classify a change (fail closed),
+and its gate accepts a run only when every unmanaged need succeeded, every job the plan selected
+succeeded and every job it did not select was skipped; a need missing from the plan, a plan job
+missing from the needs, or a malformed plan rejects the run.
+
+### `go-plan.yml`
+
+| Input | Required | Default | Meaning |
+|---|---|---|---|
+| `planner` | yes | | The planner's package path (`./cmd/ciplan`) or module version (`<module>/cmd/ciplan@<tag>`) as given to `go run`; no program arguments |
+| `planner-ref` | no | empty | Ref of the calling repository whose planner judges the change; empty or the all-zero SHA (a branch's first push) runs the planner from the head checkout, the latter with a warning; a ref that does not exist fails the job |
+| `rules` | no | `.github/ciplan.json` | Path of the rules file |
+| `since-workflow` | no | empty | Workflow file name; on `schedule`, the head SHA of its last successful run on the default branch is passed to the planner as `-since` |
+| `runs-on` | no | `ubuntu-latest` | Runner label |
+
+| Output | Meaning |
+|---|---|
+| `plan` | The plan as single-line JSON; `fromJSON(needs.plan.outputs.plan).jobs.<job>` is a boolean |
+
+Checks out the full history, sets up Go, runs the planner's `check-rules` and then `plan`. The job
+fails when either exits non-zero, which the gate then reports. The `-since` lookup runs in a
+separate job, only on `schedule` with `since-workflow` set; when it finds no successful run or the
+API call fails, the planner runs without `-since`. Permissions: the lookup job requests
+`actions: read` and the planning job `contents: read`. GitHub checks the permissions a called job
+requests before it evaluates the job's `if:`
+([actions/runner#4151](https://github.com/actions/runner/issues/4151)), so every calling job grants
+both `contents: read` and `actions: read`, whether or not it sets `since-workflow`; otherwise the
+run fails to start with "The nested job 'since' is requesting 'actions: read'".
+
+A repository that hosts its own planner sets `planner-ref` (for example the pull request's base), so
+the code under change does not select its own jobs. This covers selection only: `go-gate` runs
+`gate` from the caller's checkout, so a repository that hosts its own gate runs `gate` from a base
+checkout in its `required` job instead of using `go-gate`. The workflow checks the ref out into
+`.planner` with a read-only token and runs `check-rules` and `plan` from there, with `-root` at the
+head checkout: the rules file and the history being judged still come from the head. When the ref
+does not contain the planner's package path (the planner is being added), it falls back to the
+head's planner and emits a warning. `planner-ref` applies only to a package path of the calling
+repository (`./cmd/ciplan`); with a module version it is ignored with a warning.
+
+Because the ref's planner reads the head's rules file, a change that adds a field to the rules
+format and uses it in the same pull request is rejected: the reference planner decodes the rules
+strictly, so `check-rules` fails and with it the `plan` job. Such a change lands in two pull
+requests, the planner first and the rules that use the new field second.
+
+### `go-task.yml`
+
+| Input | Required | Default | Meaning |
+|---|---|---|---|
+| `tasks` | yes | | Newline-separated Taskfile invocations, run in order; each line is split on whitespace into the arguments of one `task` call (`lint`, `test:gate RACE=1`), and quotes are not interpreted |
+| `task-version` | yes | | Task release, literal and without a leading `v` (`3.49.1`) |
+| `runs-on` | no | `ubuntu-latest` | Runner label |
+| `cache` | no | `restore` | `restore`: restore only; `save`, for cache-warming jobs only: on an exact-key hit skip the tasks, on a miss restore by prefix, run the tasks and save when they succeed; `none`: no cache |
+| `cache-files` | no | `go.sum`, `pins.env`, `Taskfile.yml`, `.golangci.yaml` (one per line) | Newline-separated globs of tracked files whose content forms the cache key |
+| `cache-prefix` | no | `hermetic` | First segment of the cache key |
+| `fetch-depth` | no | `1` | Commits to fetch; `0` fetches the full history |
+| `timeout-minutes` | no | `15` | Job timeout |
+| `env` | no | empty | Newline-separated `KEY=value` lines written to the job environment; keys must match `^[A-Z_][A-Z0-9_]*$` |
+
+| Output | Meaning |
+|---|---|
+| `key` | The exact cache key; empty when `cache` is `none` |
+
+Checks out the repository without persisting credentials and sets up Go without setup-go's own
+cache. It installs Task in up to three runs of the `go-task/setup-task` action, each of which
+retries its own download; these are the only retried steps, and the targets never are. Then it runs
+the targets. Permissions: `contents: read`. The workflow takes no secrets.
+
+The cache holds the directory `.hermetic`, where the repository's tools, Go module cache and build
+cache live. Its key format is part of this contract, so a caller that restores the same cache
+inline can rely on it:
+
+```text
+<cache-prefix>-<RUNNER_OS>-<RUNNER_ARCH>-go<Go version>-<hash>
+```
+
+`<Go version>` is the version setup-go installs from `go.mod`, and `<hash>` is the hexadecimal
+sha256 of the output of `git ls-files --stage -- ':(glob)<glob>' …` over the `cache-files` globs,
+so it changes exactly when the content of those tracked files does. A restore that misses the exact
+key takes the newest entry with the prefix up to `go<Go version>-`, so a dependency bump pays only
+for its difference.
+
+With `save`, the job first looks the exact key up without downloading. On a hit it ends
+successfully with the notice "cache already present" and runs no tasks; on a miss it restores by
+prefix, runs the tasks and saves when they succeed. A saver therefore costs little when nothing
+changed and rebuilds the entry after a failed save or an eviction. `save` is for cache-warming jobs
+only: because a hit skips the tasks, a job whose tasks are a check (tests, lint) uses `restore`,
+and a separate warming job saves. Use `save` only in runs on the default branch or on a schedule: a
+cache saved by a pull-request run is visible to that pull request alone.
+
+### `go-gate`
+
+| Input | Required | Default | Meaning |
+|---|---|---|---|
+| `planner` | yes | | The planner's package path or module version, as for `go-plan.yml`; no program arguments |
+| `plan` | yes | | `${{ needs.plan.outputs.plan }}` |
+| `needs` | yes | | `${{ toJSON(needs) }}` |
+| `unmanaged` | no | `plan` | Comma-separated needs the plan does not list; each must have succeeded |
+
+No outputs. Two steps: set up Go, then run the planner's `gate` with `PLAN` and `NEEDS` in the
+environment; a non-zero exit fails the calling job. The calling job must check out the repository
+first.
+
+The steady-state reference is the full commit SHA of a release tag, with the tag as a comment
+(`uses: abrosimov/.github/.github/actions/go-gate@<40-character SHA> # v0.1.0`). A repository whose
+Actions settings require SHA pinning rejects an action referenced by tag; only reusable workflows
+may still be referenced by tag there. Until a caller can pin a released SHA, it may copy the two
+steps into its `required` job instead. The trade-off: the copy needs no release of this repository,
+but it duplicates the gate steps, and Renovate then updates only the actions pinned inside the copy,
+not the copied steps themselves. The first repository to call the composite does so after the first
+release tag exists.
+
+### `notify-failure.yml`
+
+| Input | Required | Default | Meaning |
+|---|---|---|---|
+| `title` | yes | | Issue title; one open issue exists per title |
+| `label` | no | `ci-failure` | Label the issue carries; created when missing |
+
+No outputs. Opens an issue with a link to the failed run, or comments on the open issue with the
+same title and label. It never closes an issue: close it by hand once the cause is fixed.
+Permissions: `issues: write`, in this job only.
+
+### The `required` job belongs to the caller
+
+The required status check is `required`, and the job that produces it must be defined in the
+calling workflow, never inside a called workflow: a job of a called workflow is not guaranteed to
+report its check under its own job name, and GitHub reports a skipped required check as passing.
+The caller's `required` job therefore runs with `if: always()`, needs every other job of the
+workflow, checks out the repository and runs `go-gate` (or its two steps).
+
+### A caller in outline
+
+A pull-request and default-branch workflow has a `plan` job that calls `go-plan.yml` with the
+repository's planner. Each job that only sets up and runs Taskfile targets calls `go-task.yml`,
+needs `plan`, and carries `if: fromJSON(needs.plan.outputs.plan).jobs.<job id>`; the job ids equal
+the names in the rules file. Jobs specific to one repository (a release check, review comments)
+stay inline under the same `if`.
+
+One cache saver job calls `go-task.yml` with `cache: save` and the targets that install every tool
+and fill the build cache, so pull-request jobs restore a complete cache and never write one. It may
+run on every push to the default branch: when the exact key already exists it ends after the lookup
+without running the targets.
+
+The `required` job closes the workflow as described above. Concurrency stays in the caller. Pull
+requests group by ref and cancel superseded runs. Default-branch runs use one group per commit, for
+example `group: ci-${{ github.ref == 'refs/heads/<default>' && github.sha || github.ref }}`,
+because in a group per ref GitHub replaces a pending run and the replaced commit gets no verdict.
+
+A scheduled workflow calls `go-plan.yml` with `since-workflow` set to its own file name, so its
+jobs run only when the default branch moved since its last successful run, and ends with a job that
+needs every other job, runs on `if: failure()` and calls `notify-failure.yml`. The vulnerability
+scan runs daily and unconditionally in a workflow of its own, outside this gated one: a scan that
+fails on a new advisory would otherwise keep the gated workflow red and its last successful commit
+stale.
+
+The calling job grants each called workflow the permissions listed above (`contents: read` and
+`actions: read` for `go-plan.yml`, `contents: read` for `go-task.yml`, `issues: write` for
+`notify-failure.yml`): a called workflow can only narrow what its caller grants.
+
+### Versions
+
+Releases are tags `vX.Y.Z` on merge commits of `master`, starting at `v0.1.0`. Consumers reference
+the reusable workflows by tag, and Renovate pins the tag's commit digest beside it; they reference
+`go-gate` by that commit SHA with the tag as a comment, which Renovate keeps up to date. Every
+third-party action inside the standard is pinned to a full commit SHA. A bump of the reference
+edits a workflow file in the consumer, which its planner treats as a change that selects every job.

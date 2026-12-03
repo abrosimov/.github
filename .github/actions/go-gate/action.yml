@@ -1,0 +1,48 @@
+name: go-gate
+description: >-
+  Judges the results of the calling job's needs against the run's plan: a
+  selected job must have succeeded and an unselected one must have been
+  skipped. Runs inside the caller's required job, after a checkout.
+
+inputs:
+  planner:
+    description: The planner's package path (./cmd/ciplan) or module version (<module>/cmd/ciplan@<tag>) as given to `go run`; no program arguments.
+    required: true
+  plan:
+    description: The plan, needs.plan.outputs.plan.
+    required: true
+  needs:
+    description: The needs context as JSON, toJSON(needs).
+    required: true
+  unmanaged:
+    description: Comma-separated needs the plan does not list.
+    required: false
+    default: plan
+
+runs:
+  using: composite
+  steps:
+    - name: Require a checkout
+      shell: bash
+      run: |
+        if [ ! -f go.mod ]; then
+          echo "::error::go-gate needs the repository checked out (no go.mod in $PWD)"
+          exit 1
+        fi
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      with:
+        go-version-file: go.mod
+        cache: false
+
+    - name: Judge the needs against the plan
+      shell: bash
+      env:
+        PLANNER: ${{ inputs.planner }}
+        PLAN: ${{ inputs.plan }}
+        NEEDS: ${{ inputs.needs }}
+        UNMANAGED: ${{ inputs.unmanaged }}
+      run: |
+        read -r -a planner <<< "$PLANNER"
+        go run "${planner[@]}" gate -unmanaged "$UNMANAGED"
