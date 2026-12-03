@@ -1,0 +1,261 @@
+name: go-task
+
+# Runs Taskfile targets on a fresh runner in the hermetic layout: the
+# repository's tools, Go module cache and build cache live under .hermetic/,
+# which is the one directory this workflow caches. The caller owns the job
+# graph; this workflow only sets up and runs the targets it is given.
+
+on:
+  workflow_call:
+    inputs:
+      tasks:
+        description: Newline-separated Taskfile invocations, run in order; each line is the argument list of one `task` call.
+        required: true
+        type: string
+      task-version:
+        description: Task release to install, literal and without a leading v (for example 3.49.1).
+        required: true
+        type: string
+      runs-on:
+        description: Runner label.
+        required: false
+        type: string
+        default: ubuntu-latest
+      cache:
+        description: "restore (restore only), save (cache-warming jobs only: on an exact-key hit skip the tasks; on a miss restore by prefix, run the tasks and save on success) or none."
+        required: false
+        type: string
+        default: restore
+      cache-files:
+        description: Newline-separated globs of tracked files whose content forms the cache key.
+        required: false
+        type: string
+        default: |
+          go.sum
+          pins.env
+          Taskfile.yml
+          .golangci.yaml
+      cache-prefix:
+        description: First segment of the cache key.
+        required: false
+        type: string
+        default: hermetic
+      fetch-depth:
+        description: Commits to fetch; 0 fetches the full history.
+        required: false
+        type: number
+        default: 1
+      timeout-minutes:
+        description: Job timeout.
+        required: false
+        type: number
+        default: 15
+      env:
+        description: Newline-separated KEY=value lines written to the job environment; keys must match ^[A-Z_][A-Z0-9_]*$.
+        required: false
+        type: string
+        default: ""
+    outputs:
+      key:
+        description: The exact cache key; empty when cache is none.
+        value: ${{ jobs.task.outputs.key }}
+
+jobs:
+  task:
+    name: task
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate inputs
+        env:
+          CACHE_MODE: ${{ inputs.cache }}
+          CACHE_PREFIX: ${{ inputs.cache-prefix }}
+          TASK_VERSION: ${{ inputs.task-version }}
+        run: |
+          case "$CACHE_MODE" in
+            restore|save|none) ;;
+            *) echo "::error::input cache must be restore, save or none, got '$CACHE_MODE'"; exit 1 ;;
+          esac
+          if [[ ! "$CACHE_PREFIX" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::input cache-prefix must match ^[A-Za-z0-9._-]+\$, got '$CACHE_PREFIX'"
+            exit 1
+          fi
+          if [[ ! "$TASK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::input task-version must be X.Y.Z without a leading v, got '$TASK_VERSION'"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: ${{ inputs.fetch-depth }}
+          persist-credentials: false
+
+      - name: Set up Go
+        id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          # The Go caches live under .hermetic/, so setup-go's own cache would
+          # restore into paths nothing reads.
+          cache: false
+
+      # The key format is part of the contract (README, "go-task.yml"): the
+      # hash is the sha256 of `git ls-files --stage` over cache-files, so it
+      # changes exactly when their content does.
+      - name: Compute cache key
+        id: key
+        if: inputs.cache != 'none'
+        env:
+          CACHE_FILES: ${{ inputs.cache-files }}
+          CACHE_PREFIX: ${{ inputs.cache-prefix }}
+          GO_VERSION: ${{ steps.go.outputs.go-version }}
+        run: |
+          pathspecs=()
+          while IFS= read -r pattern; do
+            pattern="${pattern#"${pattern%%[![:space:]]*}"}"
+            pattern="${pattern%"${pattern##*[![:space:]]}"}"
+            if [ -n "$pattern" ]; then
+              pathspecs+=(":(glob)$pattern")
+            fi
+          done <<< "$CACHE_FILES"
+          if [ "${#pathspecs[@]}" -eq 0 ]; then
+            echo "::error::input cache-files lists no glob"
+            exit 1
+          fi
+          listing="$(git ls-files --stage -- "${pathspecs[@]}")"
+          if [ -z "$listing" ]; then
+            echo "::error::input cache-files matches no tracked file"
+            exit 1
+          fi
+          hash="$(printf '%s\n' "$listing" | shasum -a 256 | cut -d' ' -f1)"
+          prefix="${CACHE_PREFIX}-${RUNNER_OS}-${RUNNER_ARCH}-go${GO_VERSION}-"
+          echo "prefix=${prefix}" >> "$GITHUB_OUTPUT"
+          echo "key=${prefix}${hash}" >> "$GITHUB_OUTPUT"
+
+      # A saver whose exact key already exists has nothing to add, so it ends
+      # here; a missing entry (first run, failed save, eviction) is rebuilt.
+      - name: Probe for the exact key
+        id: probe
+        if: inputs.cache == 'save'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .hermetic
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+      - name: Report the cache already present
+        if: steps.probe.outputs.cache-hit == 'true'
+        env:
+          KEY: ${{ steps.key.outputs.key }}
+        run: echo "::notice::cache already present (${KEY}); tasks skipped"
+
+      # Three attempts at the one network fetch that has no cache: a transient
+      # download failure must not turn the run red. Nothing after this block
+      # is retried.
+      - name: Set up Task (attempt 1 of 3)
+        id: task-1
+        if: steps.probe.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2
+        with:
+          version: ${{ inputs.task-version }}
+          repo-token: ${{ github.token }}
+
+      - name: Wait before Task attempt 2
+        if: steps.task-1.outcome == 'failure'
+        run: |
+          delay=$(( 5 + RANDOM % 5 ))
+          echo "::warning::Task setup failed (attempt 1 of 3); retrying in ${delay}s"
+          sleep "$delay"
+
+      - name: Set up Task (attempt 2 of 3)
+        id: task-2
+        if: steps.task-1.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2
+        with:
+          version: ${{ inputs.task-version }}
+          repo-token: ${{ github.token }}
+
+      - name: Wait before Task attempt 3
+        if: steps.task-2.outcome == 'failure'
+        run: |
+          delay=$(( 15 + RANDOM % 10 ))
+          echo "::warning::Task setup failed (attempt 2 of 3); retrying in ${delay}s"
+          sleep "$delay"
+
+      - name: Set up Task (attempt 3 of 3)
+        if: steps.task-2.outcome == 'failure'
+        timeout-minutes: 3
+        uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2
+        with:
+          version: ${{ inputs.task-version }}
+          repo-token: ${{ github.token }}
+
+      - name: Restore cache
+        id: restore
+        if: inputs.cache != 'none' && steps.probe.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .hermetic
+          key: ${{ steps.key.outputs.key }}
+          restore-keys: |
+            ${{ steps.key.outputs.prefix }}
+
+      - name: Export environment
+        if: inputs.env != '' && steps.probe.outputs.cache-hit != 'true'
+        env:
+          ENV_LINES: ${{ inputs.env }}
+        run: |
+          while IFS= read -r line; do
+            [ -z "${line//[[:space:]]/}" ] && continue
+            if [[ "$line" != *=* ]]; then
+              echo "::error::env line without '=': '$line'"
+              exit 1
+            fi
+            name="${line%%=*}"
+            if [[ ! "$name" =~ ^[A-Z_][A-Z0-9_]*$ ]]; then
+              echo "::error::env key must match ^[A-Z_][A-Z0-9_]*\$, got '$name'"
+              exit 1
+            fi
+            printf '%s\n' "$line" >> "$GITHUB_ENV"
+          done <<< "$ENV_LINES"
+
+      - name: Run tasks
+        if: steps.probe.outputs.cache-hit != 'true'
+        env:
+          TASKS: ${{ inputs.tasks }}
+        run: |
+          invocations=()
+          while IFS= read -r line; do
+            if [ -n "${line//[[:space:]]/}" ]; then
+              invocations+=("$line")
+            fi
+          done <<< "$TASKS"
+          if [ "${#invocations[@]}" -eq 0 ]; then
+            echo "::error::input tasks lists no invocation"
+            exit 1
+          fi
+          for invocation in "${invocations[@]}"; do
+            read -r -a args <<< "$invocation"
+            echo "::group::task ${args[*]}"
+            task "${args[@]}" < /dev/null
+            echo "::endgroup::"
+          done
+
+      - name: Save cache
+        if: inputs.cache == 'save' && steps.probe.outputs.cache-hit != 'true' && steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .hermetic
+          key: ${{ steps.key.outputs.key }}

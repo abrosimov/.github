@@ -1,0 +1,179 @@
+name: go-plan
+
+# Computes the run's plan: which of the caller's jobs this change needs. The
+# planner is the caller's choice (a local package or a pinned module version);
+# this workflow checks out the full history, checks the rules file and runs
+# the planner, whose JSON plan becomes the output `plan`.
+
+on:
+  workflow_call:
+    inputs:
+      planner:
+        description: The planner's package path (./cmd/ciplan) or module version (<module>/cmd/ciplan@<tag>) as given to `go run`; no program arguments.
+        required: true
+        type: string
+      planner-ref:
+        description: Ref of the calling repository whose planner judges the change; empty or the all-zero SHA runs the planner from the head checkout, the latter with a warning; a ref that does not exist fails the job.
+        required: false
+        type: string
+        default: ""
+      rules:
+        description: Path of the rules file.
+        required: false
+        type: string
+        default: .github/ciplan.json
+      since-workflow:
+        description: Workflow file name; on schedule, the head SHA of its last successful run on the default branch is passed to the planner as -since.
+        required: false
+        type: string
+        default: ""
+      runs-on:
+        description: Runner label.
+        required: false
+        type: string
+        default: ubuntu-latest
+    outputs:
+      plan:
+        description: The plan as single-line JSON.
+        value: ${{ jobs.plan.outputs.plan }}
+
+jobs:
+  # Isolated so that the planning job's token stays contents: read. GitHub
+  # checks this job's actions: read before its `if:`, so every caller grants
+  # it. Never fails on a lookup error: an empty SHA makes the planner select
+  # every job.
+  since:
+    name: since
+    if: inputs.since-workflow != '' && github.event_name == 'schedule'
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      sha: ${{ steps.lookup.outputs.sha }}
+    steps:
+      - name: Find the last successful run
+        id: lookup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          SINCE_WORKFLOW: ${{ inputs.since-workflow }}
+        run: |
+          if [[ ! "$SINCE_WORKFLOW" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]]; then
+            echo "::warning::since-workflow '$SINCE_WORKFLOW' is not a workflow file name; planning without -since"
+            exit 0
+          fi
+          if ! sha="$(gh api --method GET \
+                "repos/${REPOSITORY}/actions/workflows/${SINCE_WORKFLOW}/runs" \
+                -f branch="$BRANCH" -f status=success -F per_page=1 \
+                --jq '.workflow_runs[0].head_sha // ""')"; then
+            echo "::warning::could not list runs of ${SINCE_WORKFLOW}; planning without -since"
+            exit 0
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::notice::no successful run of ${SINCE_WORKFLOW} on ${BRANCH}; planning without -since"
+            exit 0
+          fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+  plan:
+    name: plan
+    needs: since
+    if: ${{ !cancelled() }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The planner diffs base against head; a shallow clone would make it
+          # select everything.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A repository that hosts its own planner must not let the code under
+      # change judge that change, so the planner can come from another ref.
+      # An all-zero SHA (the `before` of a branch's first push) names no
+      # commit and counts as unset.
+      - name: Check out the planner ref
+        if: inputs.planner-ref != '' && inputs.planner-ref != '0000000000000000000000000000000000000000'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.planner-ref }}
+          path: .planner
+          persist-credentials: false
+
+      - name: Select the planner
+        id: select
+        env:
+          PLANNER: ${{ inputs.planner }}
+          PLANNER_REF: ${{ inputs.planner-ref }}
+        run: |
+          dir=.
+          if [ "$PLANNER_REF" = 0000000000000000000000000000000000000000 ]; then
+            echo "::warning::planner-ref is the all-zero SHA; using the planner of the head checkout"
+          elif [ -n "$PLANNER_REF" ]; then
+            # The planner lists untracked files as changes; the second
+            # checkout is not one.
+            echo "/.planner/" >> .git/info/exclude
+            read -r -a planner <<< "$PLANNER"
+            if [ "${#planner[@]}" -eq 0 ]; then
+              echo "::error::input planner is empty"
+              exit 1
+            fi
+            package="${planner[${#planner[@]}-1]}"
+            case "$package" in
+              ./*|../*)
+                if [ -d ".planner/${package}" ]; then
+                  dir=.planner
+                else
+                  echo "::warning::${PLANNER_REF} does not contain ${package}; using the planner of the head checkout"
+                fi
+                ;;
+              *)
+                echo "::warning::planner-ref applies to a package path of this repository, not '${package}'; using the planner as given"
+                ;;
+            esac
+          fi
+          echo "dir=${dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # The planner runs from the selected directory; the rules file and the
+      # history it judges always come from the head checkout.
+      - name: Check the rules
+        working-directory: ${{ steps.select.outputs.dir }}
+        env:
+          PLANNER: ${{ inputs.planner }}
+          RULES: ${{ inputs.rules }}
+        run: |
+          read -r -a planner <<< "$PLANNER"
+          go run "${planner[@]}" check-rules -root "$GITHUB_WORKSPACE" -rules "$RULES"
+
+      - name: Plan
+        id: plan
+        working-directory: ${{ steps.select.outputs.dir }}
+        env:
+          PLANNER: ${{ inputs.planner }}
+          RULES: ${{ inputs.rules }}
+          SINCE: ${{ needs.since.outputs.sha }}
+        run: |
+          read -r -a planner <<< "$PLANNER"
+          since=()
+          if [ -n "$SINCE" ]; then
+            since=(-since "$SINCE")
+          fi
+          go run "${planner[@]}" plan -root "$GITHUB_WORKSPACE" -rules "$RULES" ${since[@]+"${since[@]}"}
