@@ -1,0 +1,364 @@
+name: ci-trace
+
+# Records the calling run as an OpenTelemetry trace through an otelcol-otelbox
+# relay on this runner, which forwards to the public OTLP gateway with the CI
+# client certificate and ingest token. Opt-in; off or without the secrets it
+# reports why and succeeds. The caller runs it last, with `if: always()`.
+
+on:
+  workflow_call:
+    inputs:
+      enabled:
+        description: Record the run; the caller passes its repository variable, for example vars.CI_TRACE_ENABLED == 'true'.
+        required: false
+        type: boolean
+        default: false
+      service-name:
+        description: service.name of the trace; empty uses the calling repository's name.
+        required: false
+        type: string
+        default: ""
+      gateway-endpoint:
+        description: host:port of the public OTLP/gRPC gateway ingress.
+        required: false
+        type: string
+        default: otel.abrosimov.tech:443
+      relay-version:
+        description: otelcol-otelbox release to run as the relay, X.Y.Z without a leading v.
+        required: false
+        type: string
+        default: 2.9.0
+      relay-sha256:
+        description: SHA-256 of that release's otelcol-otelbox_linux_amd64 asset; changes together with relay-version.
+        required: false
+        type: string
+        default: 90daab63486e272d1bce248e8797fa765bb118fcbc29200fb63192c4884f1593
+    secrets:
+      CI_TRACE_CLIENT_CERT:
+        description: PEM client certificate on the gateway's mTLS roster.
+        required: false
+      CI_TRACE_CLIENT_KEY:
+        description: PEM private key of that certificate.
+        required: false
+      CI_TRACE_INGEST_TOKEN:
+        description: The gateway's ingest bearer token for CI, without the Bearer prefix.
+        required: false
+
+jobs:
+  trace:
+    name: trace
+    # The release ships the relay for linux/amd64 only.
+    runs-on: ubuntu-latest
+    # Above the sum of the step bounds (download, start, export, flush), so a
+    # slow step ends in a warning rather than a timed-out job.
+    timeout-minutes: 15
+    permissions:
+      actions: read # read the run, its jobs and steps
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Decide whether to record
+        id: gate
+        env:
+          ENABLED: ${{ inputs.enabled }}
+          HAS_CLIENT_CERT: ${{ secrets.CI_TRACE_CLIENT_CERT != '' }}
+          HAS_CLIENT_KEY: ${{ secrets.CI_TRACE_CLIENT_KEY != '' }}
+          HAS_INGEST_TOKEN: ${{ secrets.CI_TRACE_INGEST_TOKEN != '' }}
+          GATEWAY_ENDPOINT: ${{ inputs.gateway-endpoint }}
+          RELAY_VERSION: ${{ inputs.relay-version }}
+          RELAY_SHA256: ${{ inputs.relay-sha256 }}
+        run: |
+          if [ "$ENABLED" != true ]; then
+            echo "::notice title=CI trace::off for this repository (input enabled is false); nothing recorded"
+            echo "record=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          missing=()
+          [ "$HAS_CLIENT_CERT" = true ] || missing+=(CI_TRACE_CLIENT_CERT)
+          [ "$HAS_CLIENT_KEY" = true ] || missing+=(CI_TRACE_CLIENT_KEY)
+          [ "$HAS_INGEST_TOKEN" = true ] || missing+=(CI_TRACE_INGEST_TOKEN)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::notice title=CI trace::not configured: this run has no ${missing[*]}; nothing recorded"
+            echo "record=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # A malformed pin is a defect and fails; a malformed endpoint is
+          # configuration and only stops the recording.
+          if [[ ! "$RELAY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::input relay-version must be X.Y.Z without a leading v, got '$RELAY_VERSION'"
+            exit 1
+          fi
+          if [[ ! "$RELAY_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::input relay-sha256 must be 64 lowercase hexadecimal characters, got '$RELAY_SHA256'"
+            exit 1
+          fi
+          if [[ ! "$GATEWAY_ENDPOINT" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]]; then
+            echo "::warning title=CI trace::input gateway-endpoint must be host:port, got '$GATEWAY_ENDPOINT'; nothing recorded"
+            echo "record=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "RELAY_DIR=${RUNNER_TEMP}/ci-trace" >> "$GITHUB_ENV"
+          echo "record=true" >> "$GITHUB_OUTPUT"
+
+      # A download failure is a telemetry problem and only stops the recording;
+      # a digest or version that differs from the pin is a defect and fails.
+      - name: Install the relay
+        id: install
+        if: steps.gate.outputs.record == 'true'
+        env:
+          RELAY_VERSION: ${{ inputs.relay-version }}
+          RELAY_SHA256: ${{ inputs.relay-sha256 }}
+        run: |
+          asset=otelcol-otelbox_linux_amd64
+          release="https://github.com/abrosimov/otelcol-otelbox/releases/download/v${RELAY_VERSION}"
+          mkdir -p "$RELAY_DIR"
+          # Two attempts per file; the checksum is a single line.
+          for file in "$asset" "${asset}.sha256"; do
+            max_time=90
+            [ "$file" = "$asset" ] || max_time=15
+            if ! curl --fail --silent --show-error --location --proto '=https' \
+              --retry 1 --retry-delay 2 --connect-timeout 10 --max-time "$max_time" \
+              --output "$RELAY_DIR/$file" "$release/$file"; then
+              echo "::warning title=CI trace::could not download ${file} of otelcol-otelbox v${RELAY_VERSION}; nothing recorded"
+              echo "installed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+
+          published="$(tr -d '[:space:]' < "$RELAY_DIR/${asset}.sha256")"
+          if [ "$published" != "$RELAY_SHA256" ]; then
+            echo "::error::otelcol-otelbox v${RELAY_VERSION} publishes sha256 ${published}, but input relay-sha256 pins ${RELAY_SHA256}"
+            exit 1
+          fi
+          if ! printf '%s  %s\n' "$RELAY_SHA256" "$RELAY_DIR/$asset" | sha256sum --check --strict --quiet -; then
+            echo "::error::the downloaded ${asset} does not match sha256 ${RELAY_SHA256}"
+            exit 1
+          fi
+          chmod 0555 "$RELAY_DIR/$asset"
+
+          reported="$("$RELAY_DIR/$asset" --version)"
+          installed_version="${reported##* }"
+          if [ "$installed_version" != "$RELAY_VERSION" ]; then
+            echo "::error::the relay binary reports version ${installed_version}, but input relay-version pins ${RELAY_VERSION}"
+            exit 1
+          fi
+          echo "binary=$RELAY_DIR/$asset" >> "$GITHUB_OUTPUT"
+          echo "installed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Start the relay
+        id: start
+        if: steps.install.outputs.installed == 'true'
+        env:
+          RELAY_BINARY: ${{ steps.install.outputs.binary }}
+          CLIENT_CERT: ${{ secrets.CI_TRACE_CLIENT_CERT }}
+          CLIENT_KEY: ${{ secrets.CI_TRACE_CLIENT_KEY }}
+          INGEST_TOKEN: ${{ secrets.CI_TRACE_INGEST_TOKEN }}
+          GATEWAY_ENDPOINT: ${{ inputs.gateway-endpoint }}
+        run: |
+          not_recorded() {
+            echo "::warning title=CI trace::$1; nothing recorded"
+            echo "started=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          umask 077
+          printf '%s\n' "$CLIENT_CERT" > "$RELAY_DIR/client-cert"
+          printf '%s\n' "$CLIENT_KEY" > "$RELAY_DIR/client-key"
+          if [[ "$INGEST_TOKEN" =~ [[:space:]] ]]; then
+            not_recorded "secret CI_TRACE_INGEST_TOKEN contains whitespace"
+          fi
+          # headers_setter sends the file's content as the whole header value.
+          printf 'Bearer %s\n' "$INGEST_TOKEN" > "$RELAY_DIR/authorization"
+
+          if ! fingerprint="$(openssl x509 -in "$RELAY_DIR/client-cert" -noout -fingerprint -sha256 2> /dev/null)"; then
+            not_recorded "secret CI_TRACE_CLIENT_CERT is not a PEM certificate"
+          fi
+          if ! openssl pkey -in "$RELAY_DIR/client-key" -noout > /dev/null 2>&1; then
+            not_recorded "secret CI_TRACE_CLIENT_KEY is not a PEM private key"
+          fi
+          # The roster names each leaf sha256-<this>.pem, so the attribute
+          # identifies the client without trusting a token name.
+          fingerprint="$(printf '%s\n' "${fingerprint#*=}" | tr -d ':' | tr 'A-F' 'a-f')"
+          echo "Client certificate sha256: ${fingerprint}"
+
+          cat > "$RELAY_DIR/relay.yaml" << 'EOF'
+          extensions:
+            healthcheckv2:
+              use_v2: true
+              http:
+                endpoint: 127.0.0.1:13133
+                status:
+                  enabled: true
+                  path: /status
+                config:
+                  enabled: false
+            headers_setter/gateway:
+              headers:
+                - action: upsert
+                  key: authorization
+                  value_file: ${env:CI_TRACE_AUTH_HEADER_FILE}
+
+          receivers:
+            # The trace action's gRPC exporter always dials TLS, so it sends
+            # OTLP/HTTP to this plaintext loopback listener.
+            otlp:
+              protocols:
+                http:
+                  endpoint: 127.0.0.1:4318
+
+          processors:
+            resource/ci_client:
+              attributes:
+                - key: otelbox.client.name
+                  value: github-actions
+                  action: upsert
+                - key: otelbox.client.repository
+                  value: ${env:GITHUB_REPOSITORY}
+                  action: upsert
+                - key: otelbox.client.certificate.sha256
+                  value: ${env:CI_TRACE_CLIENT_CERT_SHA256}
+                  action: upsert
+
+          exporters:
+            # In-memory queue: the runner is discarded after the job, so a WAL
+            # would outlive nothing. The flush step bounds the retries.
+            otlp_grpc/gateway:
+              endpoint: ${env:CI_TRACE_GATEWAY_ENDPOINT}
+              auth:
+                authenticator: headers_setter/gateway
+              tls:
+                insecure: false
+                cert_file: ${env:CI_TRACE_CLIENT_CERT_FILE}
+                key_file: ${env:CI_TRACE_CLIENT_KEY_FILE}
+              compression: zstd
+              timeout: 10s
+              sending_queue:
+                enabled: true
+              retry_on_failure:
+                enabled: true
+                initial_interval: 1s
+                max_interval: 5s
+                max_elapsed_time: 0s
+              retry_on_server_error:
+                enabled: true
+              retry_on_client_error:
+                enabled: true
+
+          service:
+            extensions: [healthcheckv2, headers_setter/gateway]
+            telemetry:
+              logs:
+                level: info
+                encoding: json
+              metrics:
+                # detailed keeps error_permanent on send_failed, which tells a
+                # refused credential from an unreachable gateway.
+                level: detailed
+                readers:
+                  - pull:
+                      exporter:
+                        prometheus:
+                          host: 127.0.0.1
+                          port: 8888
+            pipelines:
+              traces:
+                receivers: [otlp]
+                processors: [resource/ci_client]
+                exporters: [otlp_grpc/gateway]
+          EOF
+
+          export CI_TRACE_AUTH_HEADER_FILE="$RELAY_DIR/authorization"
+          export CI_TRACE_CLIENT_CERT_FILE="$RELAY_DIR/client-cert"
+          export CI_TRACE_CLIENT_KEY_FILE="$RELAY_DIR/client-key"
+          export CI_TRACE_CLIENT_CERT_SHA256="$fingerprint"
+          export CI_TRACE_GATEWAY_ENDPOINT="$GATEWAY_ENDPOINT"
+          unset CLIENT_CERT CLIENT_KEY INGEST_TOKEN
+
+          nohup "$RELAY_BINARY" --config "$RELAY_DIR/relay.yaml" > "$RELAY_DIR/relay.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 1 30); do
+            if ! kill -0 "$pid" 2> /dev/null; then
+              tail -n 20 "$RELAY_DIR/relay.log"
+              not_recorded "the relay exited during start-up"
+            fi
+            if curl --fail --silent --max-time 1 --output /dev/null http://127.0.0.1:13133/status; then
+              echo "pid=${pid}" >> "$GITHUB_OUTPUT"
+              echo "started=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 1
+          done
+          tail -n 20 "$RELAY_DIR/relay.log"
+          kill -KILL "$pid" 2> /dev/null || true
+          not_recorded "the relay did not report healthy within 30s"
+
+      # The action marks its step failed when the GitHub API or the export
+      # fails; that is reported here and never fails the job.
+      - name: Export the run's trace
+        id: export
+        if: steps.start.outputs.started == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: dash0hq/otel-cicd-action@4826b79d63662fa91657272e7711420cb6aea543 # v4
+        with:
+          otlpEndpoint: http://127.0.0.1:4318/v1/traces
+          # The relay adds the gateway credential; nothing is sent to it.
+          otlpHeaders: ""
+          otelServiceName: ${{ inputs.service-name || github.event.repository.name || github.repository }}
+          githubToken: ${{ github.token }}
+
+      - name: Flush and stop the relay
+        if: ${{ !cancelled() && steps.start.outputs.started == 'true' }}
+        env:
+          RELAY_PID: ${{ steps.start.outputs.pid }}
+          EXPORT_OUTCOME: ${{ steps.export.outcome }}
+          FLUSH_SECONDS: 60
+        run: |
+          metric_sum() {
+            awk -v name="$1" '$0 ~ "^" name "(_total)?[{ ]" { sum += $NF } END { printf "%d\n", sum }' <<< "$metrics"
+          }
+
+          deadline=$(( SECONDS + FLUSH_SECONDS ))
+          while :; do
+            metrics="$(curl --fail --silent --max-time 1 http://127.0.0.1:8888/metrics || true)"
+            accepted="$(metric_sum otelcol_receiver_accepted_spans)"
+            sent="$(metric_sum otelcol_exporter_sent_spans)"
+            failed="$(metric_sum otelcol_exporter_send_failed_spans)"
+            if [ -z "$metrics" ] || [ "$accepted" -eq 0 ] || [ $(( sent + failed )) -ge "$accepted" ]; then
+              break
+            fi
+            [ "$SECONDS" -lt "$deadline" ] || break
+            sleep 1
+          done
+
+          kill -TERM "$RELAY_PID" 2> /dev/null || true
+          for _ in $(seq 1 30); do
+            kill -0 "$RELAY_PID" 2> /dev/null || break
+            sleep 0.5
+          done
+          kill -KILL "$RELAY_PID" 2> /dev/null || true
+
+          relay_problems() {
+            grep -E '"level":"(warn|error)"' "$RELAY_DIR/relay.log" | tail -n 10 || true
+          }
+          if [ -z "$metrics" ]; then
+            relay_problems
+            echo "::warning title=CI trace::the relay stopped answering before the trace was flushed; delivery unknown"
+          elif [ "$accepted" -eq 0 ]; then
+            echo "::warning title=CI trace::the relay received no spans (export step: ${EXPORT_OUTCOME}); nothing recorded"
+          elif [ "$failed" -gt 0 ]; then
+            relay_problems
+            echo "::warning title=CI trace::the gateway refused ${failed} of ${accepted} spans; see the relay log above"
+          elif [ "$sent" -lt "$accepted" ]; then
+            relay_problems
+            echo "::warning title=CI trace::$(( accepted - sent )) of ${accepted} spans were not delivered within ${FLUSH_SECONDS}s; see the relay log above"
+          else
+            echo "::notice title=CI trace::recorded ${sent} spans"
+          fi
+
+      - name: Remove the client credentials
+        if: always() && steps.gate.outputs.record == 'true'
+        run: rm -rf "$RELAY_DIR"
