@@ -215,3 +215,101 @@ the reusable workflows by tag, and Renovate pins the tag's commit digest beside 
 `go-gate` by that commit SHA with the tag as a comment, which Renovate keeps up to date. Every
 third-party action inside the standard is pinned to a full commit SHA. A bump of the reference
 edits a workflow file in the consumer, which its planner treats as a change that selects every job.
+
+## CI trace
+
+`ci-trace.yml` records the calling run as an OpenTelemetry trace, one span per job and step, with
+[dash0hq/otel-cicd-action](https://github.com/dash0hq/otel-cicd-action). The action does not send
+to the gateway itself: the workflow starts an
+[otelcol-otelbox](https://github.com/abrosimov/otelcol-otelbox) relay on the runner, the action
+sends to it over loopback, and the relay forwards to the public OTLP gateway with the CI client
+certificate (mTLS) and the ingest bearer token. The gateway therefore sees one CI client, whatever
+the repository or job.
+
+It is opt-in per repository and off by default. A repository that has not opted in, or whose run
+has no access to the secrets, sees no change and no failure.
+
+### Opting a repository in
+
+1. Add the job below to the workflow to record, as its last job.
+2. Create the repository secrets `CI_TRACE_CLIENT_CERT`, `CI_TRACE_CLIENT_KEY` and
+   `CI_TRACE_INGEST_TOKEN` (table below). The certificate must be on the gateway's client roster
+   and the token in its ingest token list.
+3. Set the repository variable `CI_TRACE_ENABLED` to `true`. GitHub expressions compare strings
+   ignoring case, so `TRUE` or `True` also turn it on. Deleting the variable, or any other value,
+   turns the recording off again without a change to the workflow.
+
+```yaml
+  ci-trace:
+    name: CI trace
+    # Every other job of the workflow, so the trace covers the whole run.
+    needs: [build, test, required]
+    if: ${{ always() }}
+    permissions:
+      actions: read
+    uses: abrosimov/.github/.github/workflows/ci-trace.yml@<commit SHA of the tag> # <tag>
+    with:
+      enabled: ${{ vars.CI_TRACE_ENABLED == 'true' }}
+    secrets:
+      CI_TRACE_CLIENT_CERT: ${{ secrets.CI_TRACE_CLIENT_CERT }}
+      CI_TRACE_CLIENT_KEY: ${{ secrets.CI_TRACE_CLIENT_KEY }}
+      CI_TRACE_INGEST_TOKEN: ${{ secrets.CI_TRACE_INGEST_TOKEN }}
+```
+
+Keep the job out of the `needs` of the `required` job: the trace is observational and is not a
+check. The calling job grants `actions: read` even while the recording is off: GitHub checks the
+permissions a called job requests before the job runs, and a caller that grants less fails the
+whole run at start.
+
+### `ci-trace.yml`
+
+| Input | Required | Default | Meaning |
+|---|---|---|---|
+| `enabled` | no | `false` | Record the run; callers pass `${{ vars.CI_TRACE_ENABLED == 'true' }}` |
+| `service-name` | no | empty | `service.name` of the trace; empty uses the calling repository's name |
+| `gateway-endpoint` | no | `otel.abrosimov.tech:443` | `host:port` of the gateway's public OTLP/gRPC ingress |
+| `relay-version` | no | `2.9.0` | otelcol-otelbox release run as the relay, without a leading `v` |
+| `relay-sha256` | no | the digest of 2.9.0 | SHA-256 of that release's `otelcol-otelbox_linux_amd64`; changes together with `relay-version` |
+
+| Secret | Meaning |
+|---|---|
+| `CI_TRACE_CLIENT_CERT` | PEM client certificate on the gateway's mTLS roster |
+| `CI_TRACE_CLIENT_KEY` | PEM private key of that certificate |
+| `CI_TRACE_INGEST_TOKEN` | The gateway's ingest bearer token for CI, without the `Bearer ` prefix |
+
+| Repository variable (read by the caller) | Meaning |
+|---|---|
+| `CI_TRACE_ENABLED` | `true`, in any letter case, turns the recording on; unset or any other value leaves it off |
+
+No outputs. Permissions: `actions: read`, to read the run, its jobs and steps; the job requests
+nothing else. The action also looks up job annotations and pull-request labels; in a private
+repository those lookups lack permission, are logged as info, and the trace carries neither. It
+runs on `ubuntu-latest`, because the relay release ships for linux/amd64 only.
+
+What the job does in each state; only the last two rows fail it:
+
+| State | Result |
+|---|---|
+| `enabled` is false | Notice "off for this repository"; nothing else runs; succeeds |
+| Enabled, a secret absent (a fork's pull request, a Dependabot run, a repository without the secrets) | Notice "not configured" naming the absent secrets; succeeds |
+| `gateway-endpoint` is not `host:port`, a secret is malformed, or the relay cannot be downloaded or started | Warning naming the cause; succeeds |
+| The trace action fails (GitHub API, export) | Its step shows the failure, the job continues and succeeds |
+| The gateway refuses the spans, or they are not delivered within 60 seconds | Warning with the relay's last warnings and errors; succeeds |
+| Enabled with every secret present, and `relay-version` or `relay-sha256` is malformed | Fails, naming the input |
+| The release's published digest differs from `relay-sha256`, the download does not match it, or the binary reports a version other than `relay-version` | Fails, naming both values: the pin is wrong, not the telemetry |
+
+The relay listens on `127.0.0.1` only, with an in-memory queue, because the runner is discarded
+after the job. It stamps every span with `otelbox.client.name` (`github-actions`),
+`otelbox.client.repository` and `otelbox.client.certificate.sha256`, the fingerprint by which the
+gateway's roster names the certificate, so a recorded run is attributable without trusting a token
+name. The certificate, key and token are written to owner-only files under the runner's temporary
+directory, are never printed, and are deleted when the job ends. Before the job ends it waits up to
+60 seconds for the relay to deliver what it accepted, then stops the relay.
+
+The action reads the run through the API while this job is still running, so the trace job's own
+span is incomplete. The commit message and the author and committer names and addresses of the head
+commit are exported as span attributes; the action has no switch to leave them out.
+
+Callers reference the workflow by the full commit SHA of a release tag, with the tag as a comment;
+Renovate keeps both up to date. The trace action inside is pinned to a full commit SHA. A new relay
+release is adopted by changing `relay-version` and `relay-sha256` together, here or in a caller.
