@@ -313,3 +313,38 @@ commit are exported as span attributes; the action has no switch to leave them o
 Callers reference the workflow by the full commit SHA of a release tag, with the tag as a comment;
 Renovate keeps both up to date. The trace action inside is pinned to a full commit SHA. A new relay
 release is adopted by changing `relay-version` and `relay-sha256` together, here or in a caller.
+
+## Secret scan
+
+`gitleaks.yml` runs [gitleaks](https://github.com/gitleaks/gitleaks) over the commits a change adds
+and fails when it finds a secret. Every repository with Actions on calls it from its gated workflow
+and lists the calling job in the needs of its `required` job, so a leaked secret blocks the merge.
+
+```yaml
+  gitleaks:
+    name: gitleaks
+    permissions:
+      contents: read
+    uses: abrosimov/.github/.github/workflows/gitleaks.yml@<full commit SHA>
+```
+
+| Input | Required | Default | Meaning |
+|---|---|---|---|
+| `version` | no | `8.30.1` | gitleaks release, without a leading `v` |
+| `sha256` | no | the digest of 8.30.1 | SHA-256 of that release's `gitleaks_<version>_linux_x64.tar.gz`; changes together with `version` |
+| `runs-on` | no | `ubuntu-latest` | Runner label; the release asset is for linux/amd64 |
+
+No outputs, no secrets. Permissions: `contents: read`.
+
+What it scans, by the event that started the caller:
+
+| Event | Commits scanned |
+|---|---|
+| `pull_request` | those on the head and not on the base branch: `origin/<base>..<head>` |
+| `push` | those the push added: `<before>..<after>`; a push with no previous commit scans its head commit alone, with a warning |
+| any other | the checked-out commit alone |
+
+Secrets already in a repository's history are not this workflow's business: a full scan of the
+history is run by hand. Findings are redacted in the log. A false positive is silenced in the
+calling repository with a `.gitleaksignore` (one finding fingerprint per line, as gitleaks prints
+it) or a `.gitleaks.toml` at its root, both read by gitleaks itself.

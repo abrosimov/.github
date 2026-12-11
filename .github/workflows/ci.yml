@@ -30,13 +30,21 @@ jobs:
         with:
           args: -color
 
+  # The workflow from this commit, so a change to it is checked by its own
+  # pull request.
+  gitleaks:
+    name: gitleaks
+    permissions:
+      contents: read
+    uses: ./.github/workflows/gitleaks.yml
+
   # The check the baseline ruleset requires once the repository has the
   # topic ci-gated. Every other job belongs in needs; a job skipped on
   # purpose does not fail it.
   required:
     name: required
     if: always()
-    needs: [actionlint]
+    needs: [actionlint, gitleaks]
     runs-on: ubuntu-26.04
     steps:
       - name: All jobs passed
