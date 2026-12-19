@@ -1,0 +1,15 @@
+name: setup-task
+description: >-
+  Installs the Task release every repository's CI runs, so a job whose run
+  steps call task needs one step and no version of its own.
+
+runs:
+  using: composite
+  steps:
+    # The one Task release of the fleet; changing it here moves every caller
+    # that pins the new commit of this action.
+    - name: Install Task
+      uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
+      with:
+        version: 3.55.0
+        repo-token: ${{ github.token }}
