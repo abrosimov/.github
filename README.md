@@ -314,6 +314,23 @@ Callers reference the workflow by the full commit SHA of a release tag, with the
 Renovate keeps both up to date. The trace action inside is pinned to a full commit SHA. A new relay
 release is adopted by changing `relay-version` and `relay-sha256` together, here or in a caller.
 
+## Task
+
+The `setup-task` composite action installs the one [Task](https://taskfile.dev) release every
+repository's CI runs. The fleet CI policy expects each `run:` step to be a single `task` call, and
+every job with such a step to use this action before its first one:
+
+```yaml
+    steps:
+      - uses: actions/checkout@<full commit SHA> # v7
+      - uses: abrosimov/.github/.github/actions/setup-task@<full commit SHA>
+      - run: task test
+```
+
+It has no inputs and no outputs. It reads Task's release through the API with the job's token and
+needs no permission beyond what the job already has. The Task release is set in the action itself,
+so a caller moves to a new release by pinning the commit of this repository that sets it.
+
 ## Secret scan
 
 `gitleaks.yml` runs [gitleaks](https://github.com/gitleaks/gitleaks) over the commits a change adds
