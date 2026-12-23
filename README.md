@@ -331,6 +331,17 @@ It has no inputs and no outputs. It reads Task's release through the API with th
 needs no permission beyond what the job already has. The Task release is set in the action itself,
 so a caller moves to a new release by pinning the commit of this repository that sets it.
 
+## Tamias
+
+`abrosimov/.github/.github/actions/setup-tamias@<full commit SHA>` installs Task and the Tamias
+binary on Linux x64 and arm64 runners with Docker Buildx. The calling job grants `packages: read`,
+and its repository has read access to the Tamias package in GHCR. A job that calls
+`tamias secret get` also grants `id-token: write`.
+
+The action exports `/tamias` from the image pinned in [its Dockerfile](.github/actions/setup-tamias/Dockerfile).
+Renovate tracks the image tag and digest there. A caller adopts a new pin by updating the action's
+commit SHA.
+
 ## Secret scan
 
 `gitleaks.yml` runs [gitleaks](https://github.com/gitleaks/gitleaks) over the commits a change adds
