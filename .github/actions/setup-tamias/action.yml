@@ -1,0 +1,13 @@
+name: setup-tamias
+description: Installs the fleet's pinned Tamias binary on a Linux runner.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Task
+      uses: $/.github/actions/setup-task
+    - name: Install Tamias
+      shell: bash
+      env:
+        GHCR_TOKEN: ${{ github.token }}
+      run: task --dir "$GITHUB_ACTION_PATH" install
