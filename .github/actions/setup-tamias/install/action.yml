@@ -1,0 +1,7 @@
+name: Install Tamias binary
+description: Extracts the pinned Tamias binary from GHCR for the runner architecture.
+
+runs:
+  using: node24
+  main: index.js
+  post: cleanup.js
