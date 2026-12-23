@@ -6,6 +6,7 @@ const {
   rmSync, symlinkSync, writeFileSync,
 } = require('node:fs');
 const { join, resolve } = require('node:path');
+const { dockerConfigPrefix, dockerConfigState } = require('./cleanup.js');
 
 const platforms = new Map([['X64', 'linux/amd64'], ['ARM64', 'linux/arm64']]);
 const buildxFormat = '{{range .ClientInfo.Plugins}}{{if eq .Name "buildx"}}{{.Path}}{{end}}{{end}}';
@@ -31,10 +32,12 @@ function discoverBuildx(env, execute) {
   return executable;
 }
 
-function extractTamias({ env, token, platform, runnerTemp, installDir, execute }) {
+function extractTamias({ env, token, platform, runnerTemp, installDir, githubState, execute }) {
   const buildx = discoverBuildx(env, execute);
-  const dockerConfig = mkdtempSync(join(runnerTemp, 'setup-tamias-auth.'));
+  const dockerConfig = mkdtempSync(join(runnerTemp, dockerConfigPrefix));
   try {
+    // Register the directory before login so the runner can clean up after cancellation.
+    appendFileSync(githubState, `${dockerConfigState}=${dockerConfig}\n`);
     // Keep the selected Buildx plugin visible after isolating registry credentials.
     const plugins = join(dockerConfig, 'cli-plugins');
     mkdirSync(plugins, { mode: 0o700 });
@@ -62,13 +65,17 @@ function installTamias(environment = process.env, execute = execFileSync) {
   const token = required(environment, 'GHCR_TOKEN');
   required(environment, 'GITHUB_ACTOR');
   const githubPath = required(environment, 'GITHUB_PATH');
-  const runnerTemp = required(environment, 'RUNNER_TEMP');
+  const githubState = required(environment, 'GITHUB_STATE');
+  const runnerTemp = resolve(required(environment, 'RUNNER_TEMP'));
+  if (/[\r\n]/.test(runnerTemp)) {
+    throw new Error('RUNNER_TEMP must be a single-line path.');
+  }
   const env = { ...environment };
   delete env.GHCR_TOKEN;
 
   const installDir = mkdtempSync(join(runnerTemp, 'setup-tamias.'));
   try {
-    extractTamias({ env, token, platform, runnerTemp, installDir, execute });
+    extractTamias({ env, token, platform, runnerTemp, installDir, githubState, execute });
     const binary = join(installDir, 'tamias');
     chmodSync(binary, 0o700);
     execute(binary, ['--help'], { env, stdio: ['ignore', 'inherit', 'inherit'] });

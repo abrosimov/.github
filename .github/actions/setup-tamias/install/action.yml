@@ -4,3 +4,4 @@ description: Extracts the pinned Tamias binary from GHCR for the runner architec
 runs:
   using: node24
   main: index.js
+  post: cleanup.js
