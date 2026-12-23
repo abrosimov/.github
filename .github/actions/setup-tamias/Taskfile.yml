@@ -16,15 +16,29 @@ tasks:
           *) printf '%s\n' 'setup-tamias requires a Linux X64 or ARM64 runner.' >&2; exit 1 ;;
         esac
 
+        buildx_format='{{`{{range .ClientInfo.Plugins}}{{if eq .Name "buildx"}}{{.Path}}{{end}}{{end}}`}}'
+        buildx=$(env -u GHCR_TOKEN docker info --format "$buildx_format")
+        if [ ! -x "$buildx" ]; then
+          printf '%s\n' 'setup-tamias requires an executable Docker Buildx plugin.' >&2
+          exit 1
+        fi
+        case "$buildx" in
+          /*) ;;
+          *) buildx="$PWD/$buildx" ;;
+        esac
+
         umask 077
         docker_config=$(mktemp -d "$RUNNER_TEMP/setup-tamias-auth.XXXXXXXX")
         trap 'rm -rf -- "$docker_config"' EXIT
         install_dir=$(mktemp -d "$RUNNER_TEMP/setup-tamias.XXXXXXXX")
 
+        # Isolating Docker credentials also changes where the CLI looks for user plugins.
+        mkdir "$docker_config/cli-plugins"
+        ln -s -- "$buildx" "$docker_config/cli-plugins/docker-buildx"
         # An explicit auth entry keeps Docker from selecting a native credential helper.
         printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$docker_config/config.json"
         printf '%s' "$GHCR_TOKEN" |
-          DOCKER_CONFIG="$docker_config" docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          DOCKER_CONFIG="$docker_config" env -u GHCR_TOKEN docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
         unset GHCR_TOKEN
         DOCKER_CONFIG="$docker_config" docker buildx build --platform "$platform" --pull --output "$install_dir" .
 
