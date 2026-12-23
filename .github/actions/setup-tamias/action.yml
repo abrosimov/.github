@@ -7,7 +7,6 @@ runs:
     - name: Install Task
       uses: $/.github/actions/setup-task
     - name: Install Tamias
-      shell: bash
+      uses: $/.github/actions/setup-tamias/install
       env:
         GHCR_TOKEN: ${{ github.token }}
-      run: task --dir "$GITHUB_ACTION_PATH" install
