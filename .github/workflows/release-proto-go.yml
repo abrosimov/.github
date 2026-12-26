@@ -115,14 +115,35 @@ jobs:
             exit 1
           fi
 
-      # The Go module proxy serves a major version from 2 on only under a
-      # module path ending in /vN.
-      - name: Verify
-        env:
-          VERSION: ${{ inputs.version }}
+      - name: Tidy and pack the module
         working-directory: ${{ runner.temp }}/module
         run: |
           set -euo pipefail
+          go mod tidy
+          tar -cf "$RUNNER_TEMP/module.tar" .
+
+      # The tree is built as the tag job builds it, from ref's tree and the
+      # packed module, and checked out with checkout-index rather than git
+      # archive, which would apply export-ignore. The Go module proxy serves
+      # a major version from 2 on only under a module path ending in /vN.
+      - name: Verify the release tree
+        env:
+          REF: ${{ steps.inputs.outputs.ref }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          module="$RUNNER_TEMP/module-packed"
+          release="$RUNNER_TEMP/release-tree"
+          rm -rf "$module" "$release"
+          mkdir -p "$module"
+          tar -C "$module" -xf "$RUNNER_TEMP/module.tar"
+          git_dir="$(git rev-parse --absolute-git-dir)"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/verify.index"
+          git read-tree "$REF"
+          (cd "$module" && git --git-dir="$git_dir" --work-tree=. add --force --ignore-removal -- .)
+          git checkout-index --all --prefix="$release/"
+          unset GIT_INDEX_FILE
+          cd "$release"
           major="${VERSION#v}"
           major="${major%%.*}"
           want="github.com/${GITHUB_REPOSITORY}"
@@ -134,14 +155,8 @@ jobs:
             echo "::error::go.mod declares module $got; $VERSION needs $want"
             exit 1
           fi
-          go mod tidy
           go build ./...
           go vet ./...
-
-      - name: Pack the module
-        run: |
-          set -euo pipefail
-          tar -C "$RUNNER_TEMP/module" -cf "$RUNNER_TEMP/module.tar" .
 
       - name: Upload the module
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -150,7 +165,7 @@ jobs:
           path: ${{ runner.temp }}/module.tar
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 7
 
   # The only job with write access, and it runs no code of the calling
   # repository.
@@ -178,7 +193,8 @@ jobs:
 
       # The release commit is the released tree with the module added at the
       # root, files ignored by .gitignore included, and its one parent is the
-      # released commit.
+      # released commit. Its dates are ref's committer date, so a re-run
+      # writes the same commit object.
       - name: Commit
         id: commit
         env:
@@ -194,6 +210,9 @@ jobs:
           rm -rf "$module"
           mkdir -p "$module"
           tar -C "$module" -xf "$RUNNER_TEMP/artifact/module.tar"
+          GIT_AUTHOR_DATE="$(git show --no-patch --format=%cI "$REF")"
+          GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
+          export GIT_AUTHOR_DATE GIT_COMMITTER_DATE
           git_dir="$(git rev-parse --absolute-git-dir)"
           export GIT_INDEX_FILE="$RUNNER_TEMP/release.index"
           git read-tree "$REF"

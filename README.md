@@ -432,7 +432,7 @@ token minted inside a reusable workflow
 |---|---|---|---|
 | `version` | yes | | The tag, `vX.Y.Z` |
 | `go-version-file` | yes | | `go.mod` (or `go.work`) whose Go the assembly and the verification use |
-| `assemble` | yes | | Newline-separated Taskfile invocations, run at the repository root, that write the module tree into the directory named by `MODULE_DIR`; `RELEASE_VERSION` holds the version. Split as in `go-task.yml` |
+| `assemble` | yes | | Newline-separated Taskfile invocations, run at the repository root, that write the module tree into the directory named by `MODULE_DIR`; `RELEASE_VERSION` holds the version as given, `vX.Y.Z`. Split as in `go-task.yml` |
 | `ref` | no | the caller's `github.sha` | Full SHA of the commit released |
 | `runs-on` | no | `ubuntu-latest` | Runner label |
 | `timeout-minutes` | no | `15` | Timeout of each job |
@@ -442,15 +442,29 @@ token minted inside a reusable workflow
 | `commit` | SHA of the release commit the tag points at |
 
 Two jobs. `assemble` (`contents: read`) checks out `ref`, sets up Go without a cache and Task, runs
-the invocations, and fails unless `MODULE_DIR` then holds a `go.mod` declaring
-`github.com/<owner>/<repository>`, with `/vN` appended from major version 2 on, as the Go module
-proxy requires. It runs `go mod tidy`, `go build ./...` and `go vet ./...` in the module and uploads
-the module as one tar file. `tag` (`contents: write`, the only write scope) downloads it and writes
-the release commit: the tree of `ref` with the module added at the root, files the repository's
-`.gitignore` excludes included, with `ref` as its one parent, authored and committed by
-`github-actions[bot]`. It pushes that commit as the lightweight tag `version` and pushes nothing
-else, so the tag is the only ref that reaches the commit. The token is passed to `git push` as a
-header and never persisted in the checkout. A push of an existing tag fails.
+the invocations, and fails unless `MODULE_DIR` then holds a `go.mod`. It runs `go mod tidy` in the
+module and packs it as one tar file. It then builds the tree the release commit will have, the
+tree of `ref` with the module added at the root, the same way `tag` builds it, and checks it out
+with `git checkout-index` (not `git archive`, which would apply `export-ignore`). At the root of
+that tree it requires `go.mod` to declare `github.com/<owner>/<repository>`, with `/vN` appended
+from major version 2 on, as the Go module proxy requires, and runs `go build ./...` and
+`go vet ./...`. A directory of the tree that is not part of the module must therefore build too, or
+carry a name the go command skips (a leading `_` or `.`, or `testdata`). It uploads the tar file,
+kept for 7 days.
+
+`tag` (`contents: write`, the only write scope) downloads it and writes the release commit: the
+tree of `ref` with the module added at the root, files the repository's `.gitignore` excludes
+included, with `ref` as its one parent, authored and committed by `github-actions[bot]`, and dated
+with the committer date of `ref`. The same inputs therefore always give the same commit. It pushes
+that commit as the lightweight tag `version` and pushes nothing else, so the tag is the only ref
+that reaches the commit. The token is passed to `git push` as a header and never persisted in the
+checkout. A re-run of the same release pushes the same object, which the existing tag already
+holds, and succeeds; a tag holding a different commit makes the push fail.
+
+The calling workflow recomputes the version on a retry, so a retry only works while the commit
+released is still the head it releases from. For a later retry the caller gives its own dispatch
+input that names the tag and calls only `release-python.yml` with `ref` set to the tag's parent;
+the tar file's 7 days cover re-running a failed `tag` job of the same run.
 
 GitHub checks the permissions a called job requests before it evaluates its `if:`
 ([actions/runner#4151](https://github.com/actions/runner/issues/4151)), so every calling job grants
@@ -463,7 +477,8 @@ of its own instead of calling this workflow.
 |---|---|---|---|
 | `version` | yes | | `X.Y.Z`; a leading `v` is removed |
 | `working-directory` | yes | | Directory of the package's `pyproject.toml`, relative to the repository root |
-| `generate` | no | empty | Newline-separated Taskfile invocations run at the repository root before the build, with `RELEASE_VERSION` set; empty runs none and installs no Task |
+| `ref` | no | the caller's `github.sha` | Full SHA of the commit to build |
+| `generate` | no | empty | Newline-separated Taskfile invocations run at the repository root before the build, with `RELEASE_VERSION` set to the version without the `v`, `X.Y.Z`; empty runs none and installs no Task |
 | `go-version-file` | no | empty | `go.mod` (or `go.work`) whose Go the generation needs; empty sets up no Go |
 | `import-check` | no | empty | Newline-separated modules imported from the installed wheel |
 | `artifact-name` | no | `python-dist` | Name of the uploaded artefact |
@@ -474,10 +489,11 @@ of its own instead of calling this workflow.
 |---|---|
 | `artifact-name` | Name of the artefact; the wheel and the sdist are at its root |
 
-One job, `contents: read`, no cache. It checks out the calling commit, sets up uv (and Go and Task
+One job, `contents: read`, no cache. It checks out `ref`, sets up uv (and Go and Task
 when asked), runs the invocations, writes `version` into the checkout's `pyproject.toml` with
 `uv version --frozen`, so the package declares a static placeholder version, and runs `uv build`.
 It fails unless the build wrote exactly one wheel and one sdist. With `import-check`, it installs
 the wheel into a fresh virtual environment and imports each module there. It uploads the two files
-by exact path, kept for 7 days, so a re-run of a failed publish job still finds them. The workflow
-takes no secrets and publishes nothing.
+by exact path, kept for 7 days, so a re-run of a failed publish job still finds them. After that,
+the caller builds the release again from `ref`, which gives a package with the same contents. The workflow takes no
+secrets and publishes nothing.

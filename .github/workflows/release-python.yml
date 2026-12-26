@@ -18,6 +18,11 @@ on:
         description: Directory of the package's pyproject.toml, relative to the repository root.
         required: true
         type: string
+      ref:
+        description: Full SHA of the commit to build; empty takes the commit the caller runs on.
+        required: false
+        type: string
+        default: ""
       generate:
         description: Newline-separated Taskfile invocations run at the repository root before the build; each line is the argument list of one `task` call. Empty runs none and installs no Task.
         required: false
@@ -71,8 +76,14 @@ jobs:
           VERSION: ${{ inputs.version }}
           WORKING_DIRECTORY: ${{ inputs.working-directory }}
           ARTIFACT_NAME: ${{ inputs.artifact-name }}
+          REF: ${{ inputs.ref || github.sha }}
         run: |
           set -euo pipefail
+          if [[ ! "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::input ref must be a full commit SHA, got '$REF'"
+            exit 1
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
           version="${VERSION#v}"
           if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::input version must be X.Y.Z or vX.Y.Z, got '$VERSION'"
@@ -91,6 +102,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ steps.inputs.outputs.ref }}
           persist-credentials: false
 
       # No cache: a release builds from a clean runner, so nothing a pull
