@@ -444,9 +444,9 @@ token minted inside a reusable workflow
 Two jobs. `assemble` (`contents: read`) checks out `ref`, sets up Go without a cache and Task, runs
 the invocations, and fails unless `MODULE_DIR` then holds a `go.mod`. It runs `go mod tidy` in the
 module and packs it as one tar file. It then builds the tree the release commit will have, the
-tree of `ref` with the module added at the root, the same way `tag` builds it, and checks it out
-with `git checkout-index` (not `git archive`, which would apply `export-ignore`). At the root of
-that tree it requires `go.mod` to declare `github.com/<owner>/<repository>`, with `/vN` appended
+tree of `ref` with the module added at the root, the same way `tag` builds it, writes it as a tree
+object and extracts it with `git archive`, which applies `export-ignore` as the go command does
+when it zips the tagged module. At the root of that tree it requires `go.mod` to declare `github.com/<owner>/<repository>`, with `/vN` appended
 from major version 2 on, as the Go module proxy requires, and runs `go build ./...` and
 `go vet ./...`. A directory of the tree that is not part of the module must therefore build too, or
 carry a name the go command skips (a leading `_` or `.`, or `testdata`). It uploads the tar file,

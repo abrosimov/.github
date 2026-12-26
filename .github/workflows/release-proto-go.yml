@@ -123,9 +123,10 @@ jobs:
           tar -cf "$RUNNER_TEMP/module.tar" .
 
       # The tree is built as the tag job builds it, from ref's tree and the
-      # packed module, and checked out with checkout-index rather than git
-      # archive, which would apply export-ignore. The Go module proxy serves
-      # a major version from 2 on only under a module path ending in /vN.
+      # packed module, and extracted with git archive, which applies
+      # export-ignore as the go command does when it zips the tagged module.
+      # The Go module proxy serves a major version from 2 on only under a
+      # module path ending in /vN.
       - name: Verify the release tree
         env:
           REF: ${{ steps.inputs.outputs.ref }}
@@ -141,8 +142,10 @@ jobs:
           export GIT_INDEX_FILE="$RUNNER_TEMP/verify.index"
           git read-tree "$REF"
           (cd "$module" && git --git-dir="$git_dir" --work-tree=. add --force --ignore-removal -- .)
-          git checkout-index --all --prefix="$release/"
+          tree="$(git write-tree)"
           unset GIT_INDEX_FILE
+          mkdir -p "$release"
+          git archive "$tree" | tar -x -C "$release"
           cd "$release"
           major="${VERSION#v}"
           major="${major%%.*}"
