@@ -376,3 +376,108 @@ Secrets already in a repository's history are not this workflow's business: a fu
 history is run by hand. Findings are redacted in the log. A false positive is silenced in the
 calling repository with a `.gitleaksignore` (one finding fingerprint per line, as gitleaks prints
 it) or a `.gitleaks.toml` at its root, both read by gitleaks itself.
+
+## Proto release
+
+Two reusable workflows release a proto repository whose default branch holds `.proto` sources and
+no generated code: `release-proto-go.yml` tags a commit outside the default branch that adds the
+generated Go module, and `release-python.yml` builds the generated Python package. What is
+generated, and how, stays in the calling repository's Taskfile; the workflows run the Taskfile
+invocations they are given and do the steps every such repository repeats. The caller computes the
+version and decides whether there is a release at all.
+
+```yaml
+  go:
+    needs: version
+    permissions:
+      contents: write
+    uses: abrosimov/.github/.github/workflows/release-proto-go.yml@<full commit SHA>
+    with:
+      version: ${{ needs.version.outputs.version }}
+      go-version-file: tools/<tool>/go.mod
+      assemble: release:go:assemble
+
+  python:
+    needs: version
+    permissions:
+      contents: read
+    uses: abrosimov/.github/.github/workflows/release-python.yml@<full commit SHA>
+    with:
+      version: ${{ needs.version.outputs.version }}
+      working-directory: python
+      generate: python:generate
+
+  publish:
+    needs: [go, python]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@<full commit SHA>
+        with:
+          name: ${{ needs.python.outputs.artifact-name }}
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@<full commit SHA>
+```
+
+The job that publishes to PyPI belongs to the caller: PyPI trusted publishing does not accept a
+token minted inside a reusable workflow
+([PyPI's troubleshooting](https://docs.pypi.org/trusted-publishers/troubleshooting/)), so
+`release-python.yml` stops at the artefact.
+
+### `release-proto-go.yml`
+
+| Input | Required | Default | Meaning |
+|---|---|---|---|
+| `version` | yes | | The tag, `vX.Y.Z` |
+| `go-version-file` | yes | | `go.mod` (or `go.work`) whose Go the assembly and the verification use |
+| `assemble` | yes | | Newline-separated Taskfile invocations, run at the repository root, that write the module tree into the directory named by `MODULE_DIR`; `RELEASE_VERSION` holds the version. Split as in `go-task.yml` |
+| `ref` | no | the caller's `github.sha` | Full SHA of the commit released |
+| `runs-on` | no | `ubuntu-latest` | Runner label |
+| `timeout-minutes` | no | `15` | Timeout of each job |
+
+| Output | Meaning |
+|---|---|
+| `commit` | SHA of the release commit the tag points at |
+
+Two jobs. `assemble` (`contents: read`) checks out `ref`, sets up Go without a cache and Task, runs
+the invocations, and fails unless `MODULE_DIR` then holds a `go.mod` declaring
+`github.com/<owner>/<repository>`, with `/vN` appended from major version 2 on, as the Go module
+proxy requires. It runs `go mod tidy`, `go build ./...` and `go vet ./...` in the module and uploads
+the module as one tar file. `tag` (`contents: write`, the only write scope) downloads it and writes
+the release commit: the tree of `ref` with the module added at the root, files the repository's
+`.gitignore` excludes included, with `ref` as its one parent, authored and committed by
+`github-actions[bot]`. It pushes that commit as the lightweight tag `version` and pushes nothing
+else, so the tag is the only ref that reaches the commit. The token is passed to `git push` as a
+header and never persisted in the checkout. A push of an existing tag fails.
+
+GitHub checks the permissions a called job requests before it evaluates its `if:`
+([actions/runner#4151](https://github.com/actions/runner/issues/4151)), so every calling job grants
+`contents: write`. A dry run in a pull request therefore runs the caller's Taskfile targets in a job
+of its own instead of calling this workflow.
+
+### `release-python.yml`
+
+| Input | Required | Default | Meaning |
+|---|---|---|---|
+| `version` | yes | | `X.Y.Z`; a leading `v` is removed |
+| `working-directory` | yes | | Directory of the package's `pyproject.toml`, relative to the repository root |
+| `generate` | no | empty | Newline-separated Taskfile invocations run at the repository root before the build, with `RELEASE_VERSION` set; empty runs none and installs no Task |
+| `go-version-file` | no | empty | `go.mod` (or `go.work`) whose Go the generation needs; empty sets up no Go |
+| `import-check` | no | empty | Newline-separated modules imported from the installed wheel |
+| `artifact-name` | no | `python-dist` | Name of the uploaded artefact |
+| `runs-on` | no | `ubuntu-latest` | Runner label |
+| `timeout-minutes` | no | `15` | Job timeout |
+
+| Output | Meaning |
+|---|---|
+| `artifact-name` | Name of the artefact; the wheel and the sdist are at its root |
+
+One job, `contents: read`, no cache. It checks out the calling commit, sets up uv (and Go and Task
+when asked), runs the invocations, writes `version` into the checkout's `pyproject.toml` with
+`uv version --frozen`, so the package declares a static placeholder version, and runs `uv build`.
+It fails unless the build wrote exactly one wheel and one sdist. With `import-check`, it installs
+the wheel into a fresh virtual environment and imports each module there. It uploads the two files
+by exact path, kept for 7 days, so a re-run of a failed publish job still finds them. The workflow
+takes no secrets and publishes nothing.
