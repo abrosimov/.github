@@ -1,0 +1,192 @@
+name: release-python
+
+# Builds the wheel and the sdist of a Python package whose code is generated
+# at release time, checks that the wheel installs and imports in a fresh
+# virtual environment, and uploads both files as one artefact. Publishing is
+# left to the caller: PyPI trusted publishing does not accept a token minted
+# inside a reusable workflow, so the job calling pypa/gh-action-pypi-publish
+# must be a job of the calling workflow.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version to build, X.Y.Z; a leading v is removed.
+        required: true
+        type: string
+      working-directory:
+        description: Directory of the package's pyproject.toml, relative to the repository root.
+        required: true
+        type: string
+      ref:
+        description: Full SHA of the commit to build; empty takes the commit the caller runs on.
+        required: false
+        type: string
+        default: ""
+      generate:
+        description: Newline-separated Taskfile invocations run at the repository root before the build; each line is the argument list of one `task` call. Empty runs none and installs no Task.
+        required: false
+        type: string
+        default: ""
+      go-version-file:
+        description: go.mod (or go.work) whose Go the generation needs; empty sets up no Go.
+        required: false
+        type: string
+        default: ""
+      import-check:
+        description: Newline-separated modules imported from the installed wheel; empty imports none.
+        required: false
+        type: string
+        default: ""
+      artifact-name:
+        description: Name of the uploaded artefact.
+        required: false
+        type: string
+        default: python-dist
+      runs-on:
+        description: Runner label.
+        required: false
+        type: string
+        default: ubuntu-latest
+      timeout-minutes:
+        description: Job timeout.
+        required: false
+        type: number
+        default: 15
+    outputs:
+      artifact-name:
+        description: Name of the artefact holding the wheel and the sdist, at its root.
+        value: ${{ jobs.build.outputs.artifact-name }}
+
+permissions: {}
+
+jobs:
+  build:
+    name: build
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    outputs:
+      artifact-name: ${{ inputs.artifact-name }}
+    steps:
+      - name: Validate inputs
+        id: inputs
+        env:
+          VERSION: ${{ inputs.version }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+          ARTIFACT_NAME: ${{ inputs.artifact-name }}
+          REF: ${{ inputs.ref || github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::input ref must be a full commit SHA, got '$REF'"
+            exit 1
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          version="${VERSION#v}"
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::input version must be X.Y.Z or vX.Y.Z, got '$VERSION'"
+            exit 1
+          fi
+          if [[ -z "$WORKING_DIRECTORY" || "$WORKING_DIRECTORY" == /* || "$WORKING_DIRECTORY" == *..* ]]; then
+            echo "::error::input working-directory must be a relative path inside the repository, got '$WORKING_DIRECTORY'"
+            exit 1
+          fi
+          if [[ ! "$ARTIFACT_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::input artifact-name must match ^[A-Za-z0-9._-]+\$, got '$ARTIFACT_NAME'"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.inputs.outputs.ref }}
+          persist-credentials: false
+
+      # No cache: a release builds from a clean runner, so nothing a pull
+      # request saved can reach what is published.
+      - name: Set up Go
+        if: inputs.go-version-file != ''
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+          cache: false
+
+      - name: Set up Task
+        if: inputs.generate != ''
+        uses: abrosimov/.github/.github/actions/setup-task@e36e256f06b78fa6c96fe6ab0dd3e58a2c120462 # master
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Generate
+        if: inputs.generate != ''
+        env:
+          TASKS: ${{ inputs.generate }}
+          RELEASE_VERSION: ${{ steps.inputs.outputs.version }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r line; do
+            [ -z "${line//[[:space:]]/}" ] && continue
+            read -r -a args <<< "$line"
+            echo "::group::task ${args[*]}"
+            task "${args[@]}" < /dev/null
+            echo "::endgroup::"
+          done <<< "$TASKS"
+
+      # The version is written into the checkout's pyproject.toml, which the
+      # runner discards; the repository keeps a placeholder.
+      - name: Build
+        id: build
+        env:
+          VERSION: ${{ steps.inputs.outputs.version }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist"
+          rm -rf "$dist"
+          uv version --frozen --directory "$WORKING_DIRECTORY" "$VERSION"
+          uv build --directory "$WORKING_DIRECTORY" --out-dir "$dist"
+          shopt -s nullglob
+          wheels=("$dist"/*.whl)
+          sdists=("$dist"/*.tar.gz)
+          all=("$dist"/*)
+          if [ "${#wheels[@]}" -ne 1 ] || [ "${#sdists[@]}" -ne 1 ] || [ "${#all[@]}" -ne 2 ]; then
+            echo "::error::expected one wheel and one sdist in $dist, found: ${all[*]##*/}"
+            exit 1
+          fi
+          echo "wheel=${wheels[0]}" >> "$GITHUB_OUTPUT"
+          echo "sdist=${sdists[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Install the wheel and import
+        if: inputs.import-check != ''
+        env:
+          WHEEL: ${{ steps.build.outputs.wheel }}
+          MODULES: ${{ inputs.import-check }}
+        run: |
+          set -euo pipefail
+          venv="$RUNNER_TEMP/import-check"
+          rm -rf "$venv"
+          uv venv "$venv"
+          uv pip install --python "$venv" "$WHEEL"
+          while IFS= read -r module; do
+            module="${module//[[:space:]]/}"
+            [ -z "$module" ] && continue
+            echo "import $module"
+            "$venv/bin/python" -I -c 'import importlib, sys; importlib.import_module(sys.argv[1])' "$module"
+          done <<< "$MODULES"
+
+      - name: Upload the distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: |
+            ${{ steps.build.outputs.wheel }}
+            ${{ steps.build.outputs.sdist }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7

@@ -1,0 +1,239 @@
+name: release-proto-go
+
+# Releases the Go module generated from a proto repository whose default
+# branch holds no generated code. The caller's Taskfile writes the module
+# tree; this workflow verifies it, commits it on top of the released commit
+# outside any branch, and pushes the tag vX.Y.Z as the only ref to that
+# commit. The module lives at the repository root.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Release tag, vX.Y.Z.
+        required: true
+        type: string
+      go-version-file:
+        description: go.mod (or go.work) whose Go the generation and the verification use.
+        required: true
+        type: string
+      assemble:
+        description: Newline-separated Taskfile invocations, run at the repository root, that write the module tree into the directory named by MODULE_DIR; RELEASE_VERSION holds the version.
+        required: true
+        type: string
+      ref:
+        description: Full SHA of the commit released, the parent of the release commit; empty takes the commit the caller runs on.
+        required: false
+        type: string
+        default: ""
+      runs-on:
+        description: Runner label.
+        required: false
+        type: string
+        default: ubuntu-latest
+      timeout-minutes:
+        description: Timeout of each job.
+        required: false
+        type: number
+        default: 15
+    outputs:
+      commit:
+        description: SHA of the release commit the tag points at.
+        value: ${{ jobs.tag.outputs.commit }}
+
+permissions: {}
+
+jobs:
+  assemble:
+    name: assemble
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    outputs:
+      ref: ${{ steps.inputs.outputs.ref }}
+      artifact: ${{ steps.inputs.outputs.artifact }}
+    steps:
+      - name: Validate inputs
+        id: inputs
+        env:
+          VERSION: ${{ inputs.version }}
+          REF: ${{ inputs.ref || github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::input version must be vX.Y.Z, got '$VERSION'"
+            exit 1
+          fi
+          if [[ ! "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::input ref must be a full commit SHA, got '$REF'"
+            exit 1
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "artifact=go-module-$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.inputs.outputs.ref }}
+          persist-credentials: false
+
+      # No cache: a release builds from a clean runner, so nothing a pull
+      # request saved can reach what is tagged.
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+          cache: false
+
+      - name: Set up Task
+        uses: abrosimov/.github/.github/actions/setup-task@e36e256f06b78fa6c96fe6ab0dd3e58a2c120462 # master
+
+      - name: Assemble
+        env:
+          TASKS: ${{ inputs.assemble }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          export MODULE_DIR="$RUNNER_TEMP/module"
+          rm -rf "$MODULE_DIR"
+          ran=0
+          while IFS= read -r line; do
+            [ -z "${line//[[:space:]]/}" ] && continue
+            read -r -a args <<< "$line"
+            echo "::group::task ${args[*]}"
+            task "${args[@]}" < /dev/null
+            echo "::endgroup::"
+            ran=1
+          done <<< "$TASKS"
+          if [ "$ran" -eq 0 ]; then
+            echo "::error::input assemble lists no invocation"
+            exit 1
+          fi
+          if [ ! -f "$MODULE_DIR/go.mod" ]; then
+            echo "::error::the assemble tasks wrote no go.mod into MODULE_DIR"
+            exit 1
+          fi
+
+      - name: Tidy and pack the module
+        working-directory: ${{ runner.temp }}/module
+        run: |
+          set -euo pipefail
+          go mod tidy
+          tar -cf "$RUNNER_TEMP/module.tar" .
+
+      # The tree is built as the tag job builds it, from ref's tree and the
+      # packed module, and extracted with git archive, which applies
+      # export-ignore as the go command does when it zips the tagged module.
+      # The Go module proxy serves a major version from 2 on only under a
+      # module path ending in /vN.
+      - name: Verify the release tree
+        env:
+          REF: ${{ steps.inputs.outputs.ref }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          module="$RUNNER_TEMP/module-packed"
+          release="$RUNNER_TEMP/release-tree"
+          rm -rf "$module" "$release"
+          mkdir -p "$module"
+          tar -C "$module" -xf "$RUNNER_TEMP/module.tar"
+          git_dir="$(git rev-parse --absolute-git-dir)"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/verify.index"
+          git read-tree "$REF"
+          (cd "$module" && git --git-dir="$git_dir" --work-tree=. add --force --ignore-removal -- .)
+          tree="$(git write-tree)"
+          unset GIT_INDEX_FILE
+          mkdir -p "$release"
+          git archive "$tree" | tar -x -C "$release"
+          cd "$release"
+          major="${VERSION#v}"
+          major="${major%%.*}"
+          want="github.com/${GITHUB_REPOSITORY}"
+          if [ "$major" -ge 2 ]; then
+            want="$want/v$major"
+          fi
+          got="$(go mod edit -json | jq -r .Module.Path)"
+          if [ "$got" != "$want" ]; then
+            echo "::error::go.mod declares module $got; $VERSION needs $want"
+            exit 1
+          fi
+          go build ./...
+          go vet ./...
+
+      - name: Upload the module
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.inputs.outputs.artifact }}
+          path: ${{ runner.temp }}/module.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  # The only job with write access, and it runs no code of the calling
+  # repository.
+  tag:
+    name: tag
+    needs: assemble
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: write # push the release tag
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.assemble.outputs.ref }}
+          persist-credentials: false
+
+      - name: Download the module
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.assemble.outputs.artifact }}
+          path: ${{ runner.temp }}/artifact
+
+      # The release commit is the released tree with the module added at the
+      # root, files ignored by .gitignore included, and its one parent is the
+      # released commit. Its dates are ref's committer date, so a re-run
+      # writes the same commit object.
+      - name: Commit
+        id: commit
+        env:
+          REF: ${{ needs.assemble.outputs.ref }}
+          VERSION: ${{ inputs.version }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          set -euo pipefail
+          module="$RUNNER_TEMP/module"
+          rm -rf "$module"
+          mkdir -p "$module"
+          tar -C "$module" -xf "$RUNNER_TEMP/artifact/module.tar"
+          GIT_AUTHOR_DATE="$(git show --no-patch --format=%cI "$REF")"
+          GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
+          export GIT_AUTHOR_DATE GIT_COMMITTER_DATE
+          git_dir="$(git rev-parse --absolute-git-dir)"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/release.index"
+          git read-tree "$REF"
+          (cd "$module" && git --git-dir="$git_dir" --work-tree=. add --force --ignore-removal -- .)
+          tree="$(git write-tree)"
+          commit="$(printf 'Release %s\n\nThe Go module generated from %s.\n' "$VERSION" "$REF" | git commit-tree "$tree" -p "$REF")"
+          git diff --stat "$REF" "$commit" | tail -n 1
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Push the tag
+        env:
+          COMMIT: ${{ steps.commit.outputs.commit }}
+          VERSION: ${{ inputs.version }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            push origin "$COMMIT:refs/tags/$VERSION"
+          echo "::notice::tagged $COMMIT as $VERSION"
