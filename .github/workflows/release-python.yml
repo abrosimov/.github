@@ -116,7 +116,7 @@ jobs:
 
       - name: Set up Task
         if: inputs.generate != ''
-        uses: abrosimov/.github/.github/actions/setup-task@8e149e85cfa8ee7190fc73b3c153d948d2e9b3ab # master
+        uses: abrosimov/.github/.github/actions/setup-task@279685c6244a54b91e0886587ea305fb62fd1135 # master
 
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
