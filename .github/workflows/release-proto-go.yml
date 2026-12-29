@@ -87,7 +87,7 @@ jobs:
           cache: false
 
       - name: Set up Task
-        uses: abrosimov/.github/.github/actions/setup-task@5f5db5ac53e8f1a007fe5884e757028f71fa841e # master
+        uses: abrosimov/.github/.github/actions/setup-task@47e1065cda57034e17353b0dced3b1e3c78f4b49 # master
 
       - name: Assemble
         env:
