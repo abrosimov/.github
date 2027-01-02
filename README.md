@@ -216,6 +216,55 @@ the reusable workflows by tag, and Renovate pins the tag's commit digest beside 
 third-party action inside the standard is pinned to a full commit SHA. A bump of the reference
 edits a workflow file in the consumer, which its planner treats as a change that selects every job.
 
+## Rust and Python task workflows
+
+`rust-task.yml` and `python-task.yml` are the counterparts of `go-task.yml` for Rust and Python
+repositories: each sets up its language and Task, restores (or saves) the `.hermetic` cache and runs
+Taskfile targets. Every input, the output `key`, the `save` and `restore` modes, the three attempts at
+setting up Task, the permissions (`contents: read`) and the absence of secrets are as described for
+`go-task.yml` above; only what differs is listed here. They are referenced the same way:
+`abrosimov/.github/.github/workflows/rust-task.yml@<tag>`.
+
+### `rust-task.yml`
+
+| Input | Required | Default | Meaning |
+|---|---|---|---|
+| `toolchain-file` | no | `rust-toolchain.toml` | The `rust-toolchain.toml` whose `channel` the job uses; the Cargo workspace is the `Cargo.toml` beside it |
+| `cache-files` | no | `**/Cargo.lock`, `**/rust-toolchain.toml`, `Taskfile.yml` (one per line) | As for `go-task.yml` |
+| `env` | no | empty | As for `go-task.yml`; written after the Rust layout, so a line overrides it |
+
+The workflow sets the Rust layout itself, because Cargo and rustup read it from the environment:
+`RUSTUP_HOME`, `CARGO_HOME` and `CARGO_TARGET_DIR` point to `rustup`, `cargo` and `target` under
+`.hermetic/stacks/rust/`, and `CARGO_INCREMENTAL=0`. rustup on the runner installs the channel of
+the toolchain file on first use, into that `RUSTUP_HOME`, so the toolchain is cached with the rest.
+The caller's Taskfile must not set these variables to other paths, or the cache holds nothing it
+uses. The cache key is
+
+```text
+<cache-prefix>-<RUNNER_OS>-<RUNNER_ARCH>-rust<channel>-<hash>
+```
+
+with `<hash>` as for `go-task.yml`. Before it saves, a `save` job removes the artefacts of the
+workspace's own packages from every profile of the target directory (their `.fingerprint`, `build`
+and `deps` entries and binaries), because each commit rebuilds them; the dependencies remain.
+
+### `python-task.yml`
+
+| Input | Required | Default | Meaning |
+|---|---|---|---|
+| `python-version-file` | no | `.python-version` | The file whose first line that is neither blank nor a comment is the Python version; the cache key names it |
+| `uv-version` | no | empty | uv release, literal and without a leading `v`; empty lets `astral-sh/setup-uv` read `required-version` from `uv.toml` or `pyproject.toml`, or take the latest release |
+| `cache-files` | no | `uv.lock`, `pyproject.toml`, `.python-version`, `Taskfile.yml` (one per line) | As for `go-task.yml` |
+
+It installs uv without setup-uv's own cache. Python and the project environment come from the
+caller's Taskfile, which puts uv's cache, the managed Python and the environment under `.hermetic/`
+(`UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, `UV_PROJECT_ENVIRONMENT`), as the Go Taskfiles do for Go;
+what the Taskfile puts elsewhere is not cached. The cache key is
+
+```text
+<cache-prefix>-<RUNNER_OS>-<RUNNER_ARCH>-py<Python version>-<hash>
+```
+
 ## CI trace
 
 `ci-trace.yml` records the calling run as an OpenTelemetry trace, one span per job and step, with
